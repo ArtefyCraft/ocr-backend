@@ -32,7 +32,7 @@ import sys
 import json
 from pathlib import Path
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Optional
 
 if __package__:
@@ -261,9 +261,10 @@ def _explicit_invoice_kind(text: str) -> str | None:
 
 _CREDIT_REFERENCE = re.compile(
     r"^[ \t]*(?:S[āa]kotn[ēe]j[āa][ \t]+(?:dokumenta|r[ēe][ķk]ina)|"
-    r"Kredit[ēe]t[āa][ \t]+r[ēe][ķk]ina|Original[ \t]+invoice)"
-    r"[ \t]+(?:Nr\.?|No\.?|#)[ \t]*:?[ \t]*(?P<number>[\w/-]+)[ \t]*$"
-    r"(?:\n[ \t]*(?:Datums|Date)[ \t]*:?[ \t]+(?P<date>[^\n]+))?",
+    r"S[āa]kotn[ēe]jais[ \t]+r[ēe][ķk]ins|Kredit[ēe]t[āa][ \t]+r[ēe][ķk]ina|Original[ \t]+invoice)"
+    r"[ \t]+(?:Nr\.?|No\.?|#)[ \t]*:?[ \t]*(?P<number>[\w/-]+)"
+    r"(?:[ \t]+no[ \t]+(?P<inline_date>\d{2}\.\d{2}\.\d{4}))?[ \t]*$"
+    r"(?:\n[ \t]*(?:Datums|Date)[ \t]*:?[ \t]+(?P<next_line_date>[^\n]+))?",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -275,13 +276,22 @@ def _credit_reference(text: str, invoice_number: str | None) -> dict | None:
         if (not re.search(r"\d", number) or _parse_date(number)
                 or number.casefold() == (invoice_number or "").casefold()):
             continue
-        date = _parse_date(match["date"]) if match["date"] else None
-        references.setdefault(number, set()).add(date)
+        dates = references.setdefault(number, set())
+        if match["inline_date"]:
+            date = _parse_date(match["inline_date"])
+            if date is None:
+                return None
+            dates.add(date)
+        if match["next_line_date"]:
+            date = _parse_date(match["next_line_date"])
+            if date:
+                dates.add(date)
     if len(references) != 1:
         return None
     number, dates = references.popitem()
-    dates.discard(None)
-    return {"number": number, "date": dates.pop()} if len(dates) == 1 else {"number": number, "date": None}
+    if len(dates) > 1:
+        return None
+    return {"number": number, "date": dates.pop() if dates else None}
 
 
 def _explicit_header_fields(text: str, title: str, *, stop_at_reference: bool = False) -> tuple[str | None, str | None]:
@@ -298,7 +308,7 @@ def _explicit_header_fields(text: str, title: str, *, stop_at_reference: bool = 
     }
     dates = {
         _parse_date(value) for value in re.findall(
-            r"(?im)^[ \t]*(?:Datums|(?:Issue[ \t]+)?Date|Izrakst[īi][šs]anas[ \t]+datums)"
+            r"(?im)^[ \t]*(?:(?:R[ēe][ķk]ina[ \t]+)?Datums|(?:Issue[ \t]+)?Date|Izrakst[īi][šs]anas[ \t]+datums)"
             r"(?:[ \t]*:[ \t]*|[ \t]+)([^\n]+)$",
             header,
         )
@@ -306,17 +316,30 @@ def _explicit_header_fields(text: str, title: str, *, stop_at_reference: bool = 
     return (numbers.pop() if len(numbers) == 1 else None, dates.pop() if len(dates) == 1 else None)
 
 
+def _printed_decimal(value: str) -> Decimal:
+    return Decimal(value.replace("−", "-").replace(",", "."))
+
+
 def _parse_credit_totals(text: str, zero_vat_basis: bool) -> tuple[float, float, float] | None:
     amount = r"[ \t]*:?[ \t]+([−-]?\d+[.,]\d{2})[ \t]*"
-    matches = {
-        tuple(Decimal(value.replace("−", "-").replace(",", ".")) for value in group)
-        for group in re.findall(
-            rf"(?im)^[ \t]*(?:Kred[īi]ta|Kredit[ēe]jam[āa])[ \t]+summa[ \t]+bez[ \t]+PVN{amount}\n"
-            rf"(?:[ \t]*\n)*[ \t]*PVN{amount}\n"
-            rf"(?:[ \t]*\n)*[ \t]*(?:Kred[īi]ta|Kredit[ēe]jam[āa])[ \t]+summa[ \t]+ar[ \t]+PVN{amount}$",
-            text,
-        )
-    }
+    credit_label = r"(Kred[īi]ta[ \t]+|Kredit[ēe]jam[āa][ \t]+)?"
+    matches = set()
+    for labeled_net, net, printed_rate, vat, labeled_gross, gross in re.findall(
+        rf"(?im)^[ \t]*{credit_label}summa[ \t]+bez[ \t]+PVN{amount}\n"
+        rf"(?:[ \t]*\n)*[ \t]*PVN(?:[ \t]+(\d+)[ \t]*%)?{amount}\n"
+        rf"(?:[ \t]*\n)*[ \t]*(?:{credit_label}summa|Kop[āa])[ \t]+ar[ \t]+PVN{amount}$",
+        text,
+    ):
+        net, vat, gross = map(_printed_decimal, (net, vat, gross))
+        if bool(labeled_net) != bool(labeled_gross) or (not labeled_net and (net >= 0 or gross >= 0 or vat > 0)):
+            return None
+        if printed_rate:
+            rate = int(printed_rate)
+            computed_vat = (net * rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if rate not in (0, 5, 12, 21) or computed_vat != vat:
+                return None
+            zero_vat_basis = zero_vat_basis or rate == 0
+        matches.add((net, vat, gross))
     if len(matches) != 1:
         return None
     net, vat, gross = matches.pop()
@@ -332,9 +355,31 @@ def _parse_credit_totals(text: str, zero_vat_basis: bool) -> tuple[float, float,
 
 
 _REQUESTED_ADVANCE_LABEL = r"(?:Avansa[ \t]+summa|Piepras[īi]tais[ \t]+avanss)"
+_ADVANCE_BASIS_LABEL = r"L[īi]guma[ \t]+darbu[ \t]+v[ēe]rt[īi]ba[ \t]+bez[ \t]+PVN"
+_PERCENTAGE_ADVANCE_LABEL = r"Piepras[īi]tais[ \t]+(\d+(?:[.,]\d+)?)[ \t]*%[ \t]+avanss"
+_EUR_AMOUNT = r"[ \t]*:[ \t]*(\d+[.,]\d{2})[ \t]+EUR[ \t]*$"
 
 
-def _requested_advance_matches(text: str, net: float, gross: float) -> bool:
+def _verified_percentage_advance(text: str, net: float) -> re.Match[str] | None:
+    bases = list(re.finditer(rf"(?im)^[ \t]*{_ADVANCE_BASIS_LABEL}\b", text))
+    requests = list(re.finditer(rf"(?im)^[ \t]*{_PERCENTAGE_ADVANCE_LABEL}\b", text))
+    if len(bases) != 1 or len(requests) != 1:
+        return None
+    match = re.match(
+        rf"(?im)[ \t]*{_ADVANCE_BASIS_LABEL}{_EUR_AMOUNT}\n(?:[ \t]*\n)*"
+        rf"[ \t]*{_PERCENTAGE_ADVANCE_LABEL}[ \t]+bez[ \t]+PVN{_EUR_AMOUNT}",
+        text[bases[0].start():],
+    )
+    if match is None:
+        return None
+    basis, rate, requested = map(_printed_decimal, match.groups())
+    computed = (basis * rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if basis <= 0 or not 0 < rate <= 100 or computed != requested or requested != Decimal(str(net)):
+        return None
+    return bases[0]
+
+
+def _requested_advance_matches(text: str, net: float, gross: float, percentage_verified: bool) -> bool:
     amounts = {
         _parse_amount(value)
         for value in re.findall(
@@ -343,16 +388,19 @@ def _requested_advance_matches(text: str, net: float, gross: float) -> bool:
             text,
         )
     }
+    if re.search(rf"(?im)^[ \t]*{_PERCENTAGE_ADVANCE_LABEL}\b", text):
+        return percentage_verified and amounts in (set(), {net})
     return amounts == {net} or amounts == {gross}
 
 
 def _printed_description(value: str) -> str | None:
     value = value.strip()
+    order_reference = re.fullmatch(r"(?i)Pas[ūu]t[īi]jums[ \t]*:?[ \t]+[\w/-]+", value)
     if _DOCUMENT_HEADING.match(value) or not re.search(r"[^\W\d_]{2}", value) or re.search(
         r"(?i)\b(?:(?:Pas[ūu]t[īi]juma|L[īi]guma|Dokumenta|R[ēe][ķk]ina)[ \t]+Nr\.?|"
         r"Atsauce|Kontakt(?:s|i|persona)|T[āa]lrunis|E-pasts|IBAN|P[āa]rdev[ēe]js|Pirc[ēe]js|Sa[ņn][ēe]m[ēe]js)\b|@",
         value,
-    ):
+    ) or order_reference:
         return None
     return value
 
@@ -360,7 +408,7 @@ def _printed_description(value: str) -> str | None:
 def _single_credit_description(text: str, net: float) -> str | None:
     headers = list(re.finditer(
         r"(?im)^[ \t]*Apraksts[ \t]+Daudzums[ \t]+(?:(?P<unit>Vien[īi]bas[ \t]+cena)[ \t]+)?"
-        r"(?:Kred[īi]ta[ \t]+summa|Summa)[ \t]*$",
+        r"(?:(?P<net>Summa[ \t]+bez[ \t]+PVN)|Kred[īi]ta[ \t]+summa|Summa)[ \t]*$",
         text,
     ))
     if len(headers) != 1:
@@ -368,16 +416,18 @@ def _single_credit_description(text: str, net: float) -> str | None:
     header = headers[0]
     amount = r"[−-]?\d+[.,]\d{2}"
     unit_price = rf"[ \t]+(?P<unit_price>{amount})" if header["unit"] else ""
+    quantity_unit = r"(?:[ \t]+gab\.?)?" if header["net"] else ""
+    next_header = r"(?:PVN[ \t]+likme|Summa[ \t]+bez[ \t]+PVN)" if header["net"] else r"PVN[ \t]+likme"
     match = re.match(
         rf"(?i)\n(?:[ \t]*\n)*[ \t]*(?P<description>[^\n]+?)[ \t]+(?P<quantity>[−-]?\d+)"
-        rf"{unit_price}[ \t]+(?P<total>{amount})[ \t]*\n(?:[ \t]*\n)*[ \t]*PVN[ \t]+likme\b",
+        rf"{quantity_unit}{unit_price}[ \t]+(?P<total>{amount})[ \t]*\n(?:[ \t]*\n)*[ \t]*{next_header}\b",
         text[header.end():],
     )
     if not match:
         return None
 
     def magnitude(key):
-        return abs(Decimal(match[key].replace("−", "-").replace(",", ".")))
+        return abs(_printed_decimal(match[key]))
 
     total = magnitude("total")
     quantity = magnitude("quantity")
@@ -386,7 +436,20 @@ def _single_credit_description(text: str, net: float) -> str | None:
     return _printed_description(match["description"])
 
 
-def _printed_advance_description(text: str, net: float, gross: float) -> str | None:
+def _printed_advance_description(
+        text: str, net: float, gross: float, percentage_basis: re.Match[str] | None,
+) -> str | None:
+    if percentage_basis:
+        positions = list(re.finditer(r"(?im)^[ \t]*Poz[īi]cija[ \t]*:[ \t]*", text))
+        if len(positions) != 1:
+            return None
+        match = re.match(
+            r"(?i)(?P<description>[^\n]+)\n(?:[ \t]*\n)*"
+            r"(?:[ \t]*Pas[ūu]t[īi]jums[ \t]+[\w/-]+[ \t]*\n(?:[ \t]*\n)*)?$",
+            text[positions[0].end():percentage_basis.start()],
+        )
+        return _printed_description(match["description"]) if match else None
+
     labels = list(re.finditer(r"(?im)^[ \t]*Avansa[ \t]+apraksts[ \t]*:?[ \t]+", text))
     if len(labels) != 1:
         return None
@@ -867,6 +930,8 @@ def extract_digital_invoice(pdf_path: str) -> dict:
     result["seller_vat"], src["seller_vat"] = _parse_seller_vat(raw_text)
 
     # --- Amounts ---
+    percentage_basis = None
+    percentage_request = explicit_kind == "advance" and bool(re.search(rf"(?im)^[ \t]*{_PERCENTAGE_ADVANCE_LABEL}\b", raw_text))
     if explicit_kind == "credit":
         zero_vat_basis = result["vat_rate"] == 0 or result["reverse_charge"] or result["non_vat_payer"]
         totals = _parse_credit_totals(raw_text, zero_vat_basis)
@@ -880,7 +945,8 @@ def extract_digital_invoice(pdf_path: str) -> dict:
         result["total_gross"], src["total_gross"] = _parse_total_gross(raw_text)
         result["total_net"], src["total_net"] = _parse_total_net(raw_text)
         result["total_vat"], src["total_vat"] = _parse_total_vat(raw_text)
-    if explicit_kind != "credit" and result["total_gross"] is None and result["currency"] == "EUR":
+    if (explicit_kind != "credit" and not percentage_request
+            and result["total_gross"] is None and result["currency"] == "EUR"):
         totals = _labeled_eur_totals(raw_text)
         if totals and all(result[field] in (None, value) for field, value in totals.items()):
             for field, value in totals.items():
@@ -888,17 +954,32 @@ def extract_digital_invoice(pdf_path: str) -> dict:
                     result[field] = value
                     src[field] = "reconciled_eur_totals"
     if ((regular_lv_invoice or explicit_kind == "advance")
-            and result["total_gross"] is None and result["currency"] == "EUR"
+            and (result["total_gross"] is None or percentage_request) and result["currency"] == "EUR"
             and not result["reverse_charge"] and not result["non_vat_payer"]):
         latvian_totals = parse_latvian_totals(raw_text)
         if latvian_totals:
             net, vat, gross = latvian_totals
             vat_is_tax_base = src["total_vat"] == "pvn_21pct" and result["total_vat"] == net
-            compatible = result["total_net"] in (None, net) and (result["total_vat"] in (None, vat) or vat_is_tax_base)
-            if compatible and (explicit_kind != "advance" or _requested_advance_matches(raw_text, net, gross)):
+            compatible = (
+                result["total_gross"] in (None, gross) and result["total_net"] in (None, net)
+                and (result["total_vat"] in (None, vat) or vat_is_tax_base)
+            )
+            if percentage_request:
+                percentage_basis = _verified_percentage_advance(raw_text, net)
+            advance_matches = explicit_kind != "advance" or _requested_advance_matches(
+                raw_text, net, gross, percentage_basis is not None,
+            )
+            if compatible and advance_matches:
                 for field, value in zip(("total_net", "total_vat", "total_gross"), (net, vat, gross)):
                     result[field] = value
                     src[field] = "reconciled_latvian_totals"
+                if percentage_basis:
+                    result["requested_advance_gross"] = gross
+                    src["requested_advance_gross"] = "reconciled_percentage_advance"
+    if percentage_request and result.get("requested_advance_gross") is None:
+        for field in ("total_net", "total_vat", "total_gross"):
+            result[field], src[field] = None, "unverified_percentage_advance"
+        warnings.append("The printed percentage advance does not reconcile with its contract basis and totals.")
 
     # --- For non-VAT payers: net = gross if net not found ---
     if result["non_vat_payer"] and result["total_net"] is None and result["total_gross"] is not None:
@@ -921,7 +1002,9 @@ def extract_digital_invoice(pdf_path: str) -> dict:
             description = _single_credit_description(raw_text, result["total_net"])
         elif explicit_kind == "advance" and src.get("total_gross") == "reconciled_latvian_totals":
             if _explicit_header_fields(raw_text, _ADVANCE_TITLE) == (result["invoice_number"], result["invoice_date"]):
-                description = _printed_advance_description(raw_text, result["total_net"], result["total_gross"])
+                description = _printed_advance_description(
+                    raw_text, result["total_net"], result["total_gross"], percentage_basis,
+                )
         if description:
             result["item_description"] = description
             result["verified_digital_accounting"] = True

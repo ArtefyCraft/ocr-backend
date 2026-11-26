@@ -34,6 +34,29 @@ PVN 50,40
 KOPĀ ar PVN 290,40
 """
 
+_CREDIT_WITH_PRINTED_RATE = """Kredītrēķins Nr. KR-811
+Izrakstīšanas datums: 25.11.2026
+Pārdevējs: SIA Ozolu Darbi Pircējs: SIA Vēju Nams
+Sākotnējais rēķins Nr. OR-237 no 21.11.2026
+Apraksts Daudzums Summa bez PVN
+Noliktavas stiprinājumi 2 gab. -40,00
+Summa bez PVN -40,00
+PVN 21% -8,40
+Kopā ar PVN -48,40
+"""
+
+_PERCENTAGE_ADVANCE = """Avansa rēķins Nr. AV-909
+Rēķina datums: 25.11.2026
+Pārdevējs: SIA Ozolu Darbi Pircējs: SIA Vēju Nams
+Pozīcija: Piegādes sagatavošana
+Pasūtījums OR-239
+Līguma darbu vērtība bez PVN: 600,00 EUR
+Pieprasītais 20% avanss bez PVN: 120,00 EUR
+Summa bez PVN 120,00
+PVN 25,20
+Kopā ar PVN 145,20
+"""
+
 
 class DigitalCreditAdvanceTests(unittest.TestCase):
     @staticmethod
@@ -120,6 +143,58 @@ class DigitalCreditAdvanceTests(unittest.TestCase):
         ):
             with self.subTest(text=text):
                 result = self.parse(text)
+                self.assertNotIn("item_description", result)
+                self.assertNotIn("verified_digital_accounting", result)
+
+    def test_credit_inline_reference_and_printed_rate_are_independent(self):
+        result = self.parse(_CREDIT_WITH_PRINTED_RATE)
+        self.assertEqual(result["invoice_number"], "KR-811")
+        self.assertEqual(result["invoice_date"], "2026-11-25")
+        self.assertEqual(result["credit_note_reference"], {"number": "OR-237", "date": "2026-11-21"})
+        self.assertEqual(result["booking_amount"], -48.4)
+        self.assertEqual(result["item_description"], "Noliktavas stiprinājumi")
+        for text in (
+            _CREDIT_WITH_PRINTED_RATE.replace("no 21.11.2026", "no 31.11.2026"),
+            _CREDIT_WITH_PRINTED_RATE.replace("no 21.11.2026", "no 21.11.2026\nDatums 20.11.2026"),
+            _CREDIT_WITH_PRINTED_RATE.replace("OR-237", "KR-811"),
+            _CREDIT_WITH_PRINTED_RATE.replace("PVN 21%", "PVN 12%"),
+            _CREDIT_WITH_PRINTED_RATE.replace("PVN -40,00", "PVN 40,00")
+                                    .replace("21% -8,40", "21% 8,40")
+                                    .replace("PVN -48,40", "PVN 48,40"),
+        ):
+            with self.subTest(text=text):
+                result = self.parse(text)
+                self.assertIsNone(result["booking_amount"])
+                self.assertNotIn("verified_digital_accounting", result)
+
+    def test_explicit_percentage_requires_printed_basis_and_reconciled_totals(self):
+        result = self.parse(_PERCENTAGE_ADVANCE)
+        self.assertEqual(result["requested_advance_gross"], 145.2)
+        self.assertEqual(result["booking_amount"], 145.2)
+        self.assertEqual(result["item_description"], "Piegādes sagatavošana")
+        self.assertIs(result["verified_digital_accounting"], True)
+        self.assertNotIn("paid_amount", result)
+        for text in (
+            _PERCENTAGE_ADVANCE.replace("Līguma darbu vērtība bez PVN: 600,00 EUR\n", ""),
+            _PERCENTAGE_ADVANCE.replace("600,00 EUR", "700,00 EUR"),
+            _PERCENTAGE_ADVANCE.replace("20% avanss", "30% avanss"),
+            _PERCENTAGE_ADVANCE.replace("Kopā ar PVN 145,20", "Kopā ar PVN 146,20"),
+            _PERCENTAGE_ADVANCE + "\nTotal in EUR 600.00",
+            _PERCENTAGE_ADVANCE + "\nAvansa summa 600,00",
+        ):
+            with self.subTest(text=text):
+                result = self.parse(text)
+                self.assertIsNone(result["booking_amount"])
+                self.assertNotIn("requested_advance_gross", result)
+                self.assertNotIn("verified_digital_accounting", result)
+
+        for text in (
+            _PERCENTAGE_ADVANCE.replace("Pozīcija: Piegādes sagatavošana\n", ""),
+            _PERCENTAGE_ADVANCE.replace("Piegādes sagatavošana", "Pasūtījums OR-239"),
+        ):
+            with self.subTest(text=text):
+                result = self.parse(text)
+                self.assertEqual(result["requested_advance_gross"], 145.2)
                 self.assertNotIn("item_description", result)
                 self.assertNotIn("verified_digital_accounting", result)
 

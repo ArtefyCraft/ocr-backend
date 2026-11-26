@@ -27,6 +27,7 @@ Output schema (JSON):
   credit_note_reference  dict?  Original invoice number and optional date (credit notes only)
   item_description  str?  Single verified printed description (credit or advance only)
   verified_digital_accounting  bool?  True only when the printed description and amounts are verified
+  requested_advance_gross  num?  Verified requested percentage advance including VAT
   seller_name       str?
   seller_vat        str?
   invoice_number    str?
@@ -155,7 +156,7 @@ def process_invoice_bridge(payload: dict) -> dict:
     for field in [
         "invoice_type", "seller_name", "seller_vat",
         "invoice_number", "invoice_date", "due_date", "currency",
-        "item_description", "verified_digital_accounting",
+        "item_description", "verified_digital_accounting", "requested_advance_gross",
         "total_gross", "total_net", "total_vat", "vat_rate",
         "reverse_charge", "non_vat_payer", "booking_amount",
         "warnings", "confidence", "triangle_status",
