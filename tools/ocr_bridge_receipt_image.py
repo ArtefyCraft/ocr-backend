@@ -120,7 +120,8 @@ def process_receipt_bridge(payload: dict) -> dict:
 
     try:
         from tools.extract_receipt_image import extract_receipt
-        extracted = extract_receipt(source_file)
+        include_fallback = (payload.get("metadata") or {}).get("verified_receipt_fallback") is True
+        extracted = extract_receipt(source_file, include_verified_fallback=include_fallback)
     except Exception as exc:
         return _failed(payload, DECISION_CRASHED, f"Extraction error: {exc}")
 
@@ -168,6 +169,8 @@ def process_receipt_bridge(payload: dict) -> dict:
         return out
 
     out["status"] = "OK"
+    if include_fallback and extracted.get("verified_receipt_fallback"):
+        out["verified_receipt_fallback"] = extracted["verified_receipt_fallback"]
     return out
 
 

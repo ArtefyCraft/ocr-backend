@@ -40,9 +40,11 @@ from typing import Optional
 
 if __package__:
     from .labeled_totals import parse_latvian_totals
+    from .receipt_fallback import verified_receipt_fallback
     from .tesseract_config import configure_tesseract
 else:
     from labeled_totals import parse_latvian_totals
+    from receipt_fallback import verified_receipt_fallback
     from tesseract_config import configure_tesseract
 
 try:
@@ -468,7 +470,7 @@ def _ocr_confidence(text: str) -> str:
 # Main extractor
 # ---------------------------------------------------------------------------
 
-def extract_receipt(image_path: str) -> dict:
+def extract_receipt(image_path: str, *, include_verified_fallback: bool = False) -> dict:
     """
     Extract structured fields from a receipt image.
     Always returns a valid dict.
@@ -566,6 +568,11 @@ def extract_receipt(image_path: str) -> dict:
         result["confidence"] = "medium"
     else:
         result["confidence"] = "high" if ocr_qual != "medium" else "medium"
+
+    if include_verified_fallback and triangle_status == "OK" and ocr_qual != "low":
+        evidence = verified_receipt_fallback(raw_text, result)
+        if evidence:
+            result["verified_receipt_fallback"] = evidence
 
     return result
 

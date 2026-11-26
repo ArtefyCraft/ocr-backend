@@ -45,6 +45,7 @@ import sys
 import json
 from pathlib import Path
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 try:
@@ -62,7 +63,7 @@ except ImportError:
 # Provider detection
 # ---------------------------------------------------------------------------
 
-def _peek_text(pdf_path: str, max_pages: int = 2) -> str:
+def _peek_text(pdf_path: str, max_pages: Optional[int] = 2) -> str:
     """
     Extract text from the first N pages only — used for fast provider detection.
     Avoids reading the full PDF twice when the provider can be identified from
@@ -86,9 +87,9 @@ def detect_provider(text: str) -> tuple[str, str]:
       provider:   'tele2' | 'bite' | 'unknown'
       confidence: 'high' | 'medium' | 'low'
     """
-    has_tele2 = "Tele2" in text
+    has_tele2 = bool(re.search(r"\bTele2\b", text, re.IGNORECASE))
     has_dfc = "DFC_" in text          # Tele2 digital PDFs embed DFC_ metadata
-    has_bite = "BITE Latvija" in text
+    has_bite = bool(re.search(r"\bBite[ \t]+Latvija\b", text, re.IGNORECASE))
 
     if has_tele2 and has_bite:
         # Both labels found — unexpected; flag for review
@@ -127,6 +128,79 @@ def _split_billing_period(period: Optional[str]) -> tuple[Optional[str], Optiona
         return from_date, to_date
     except ValueError:
         return None, None
+
+
+# ---------------------------------------------------------------------------
+# Labeled billing summaries
+# ---------------------------------------------------------------------------
+
+_SUMMARY_HEADER = re.compile(r"^[ \t]*Operators:?[ \t]+(?:Tele2|Bite[ \t]+Latvija)[ \t]*$", re.I | re.M)
+_AMOUNT = r"(?:\d{1,3}(?:[ \t]\d{3})+|\d+)[.,]\d{2}"
+_DATE = r"\d{2}\.\d{2}\.\d{4}"
+_PREVIOUS = "Iepriekšējais atlikums"
+
+
+def _label_contents(text: str, label: str) -> list[str]:
+    return re.findall(rf"^[ \t]*{re.escape(label)}(?=[: \t]|$):?([^\n]*)$", text, re.I | re.M)
+
+
+def _labeled_value(text: str, label: str, pattern: str) -> Optional[str]:
+    values = {line.strip() for line in _label_contents(text, label)}
+    if len(values) != 1:
+        return None
+    value = values.pop()
+    return value if re.fullmatch(pattern, value) else None
+
+
+def _decimal_amount(value: Optional[str]) -> Optional[Decimal]:
+    return Decimal(re.sub(r"[ \t]", "", value).replace(",", ".")) if value is not None else None
+
+
+def _parse_labeled_summary(text: str, path: Path, provider: str) -> dict:
+    """Read the labeled current charges, tax row, and balance independently."""
+    period_start = _labeled_value(text, "Periods no", _DATE)
+    period_end = _labeled_value(text, "Periods līdz", _DATE)
+    invoice_date = _labeled_value(text, "Izrakstīšanas datums", _DATE)
+    try:
+        invoice_date = datetime.strptime(invoice_date, "%d.%m.%Y").date().isoformat() if invoice_date else None
+    except ValueError:
+        invoice_date = None
+
+    service_base = _decimal_amount(_labeled_value(text, "Kārtējā perioda pakalpojumi", _AMOUNT))
+    current = _decimal_amount(_labeled_value(text, "Kārtējā rēķina kopsumma", _AMOUNT))
+    payable = _decimal_amount(_labeled_value(text, "Summa apmaksai", _AMOUNT))
+    previous = _decimal_amount(_labeled_value(text, _PREVIOUS, _AMOUNT))
+    if previous is None and not _label_contents(text, _PREVIOUS):
+        previous = Decimal(0)
+
+    tax_rows = set(re.findall(
+        rf"^PVN likme[ \t]+Bāze[ \t]+PVN[ \t]*\n[ \t]*\d+(?:[.,]\d+)?[ \t]*%"
+        rf"[ \t]+({_AMOUNT})[ \t]+({_AMOUNT})[ \t]*$(?!\n[ \t]*\d+(?:[.,]\d+)?[ \t]*%)",
+        text, re.I | re.M,
+    ))
+    net = vat = None
+    if len(tax_rows) == 1:
+        net, vat = map(_decimal_amount, tax_rows.pop())
+
+    reconciles = (
+        None not in (service_base, net, vat, current, previous, payable)
+        and service_base == net and net + vat == current and current + previous == payable
+    )
+    amounts = {"total_payable": payable, "previous_balance_or_overdue": previous}
+    if reconciles:
+        amounts.update(total_net=net, total_vat=vat, total_gross=current,
+                       current_period_amount=current, booking_amount=current)
+    return {
+        "source_file": path.name,
+        "seller_name": "SIA Tele2" if provider == "tele2" else "SIA Bite Latvija",
+        "invoice_number": _labeled_value(text, "Rēķina Nr.", r"\d+(?:-\d+)?"),
+        "invoice_date": invoice_date,
+        "billing_period": f"{period_start} - {period_end}" if period_start and period_end else None,
+        **{key: float(value) for key, value in amounts.items() if value is not None},
+        "field_sources": {key: "labeled_summary" for key, value in amounts.items() if value is not None},
+        "extraction_method": "deterministic",
+        "warnings": [] if reconciles else ["Current charges, tax, balance and payable could not be reconciled"],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -277,7 +351,9 @@ def route_telecom(pdf_path: str) -> dict:
 
     # 2. Call provider extractor
     try:
-        if provider == "tele2":
+        if _SUMMARY_HEADER.search(peek):
+            raw = _parse_labeled_summary(_peek_text(pdf_path, max_pages=None), Path(pdf_path), provider)
+        elif provider == "tele2":
             from tools.extract_tele2_pdf import extract_tele2
             raw = extract_tele2(pdf_path)
         elif provider == "bite":
