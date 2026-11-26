@@ -27,6 +27,8 @@ Master output contract:
   error_message     str?
 """
 
+import base64
+import io
 import os
 import sys
 import json
@@ -168,6 +170,24 @@ def _dispatch(family: str, payload: dict) -> dict:
 # Main processor
 # ---------------------------------------------------------------------------
 
+def _pdf_preview(source_file: str) -> str:
+    import pypdfium2
+
+    with pypdfium2.PdfDocument(source_file) as pdf:
+        page = pdf[0]
+        try:
+            scale = min(4, 2400 / max(page.get_size()))
+            bitmap = page.render(scale=scale)
+            try:
+                with io.BytesIO() as buffer:
+                    bitmap.to_pil().convert("RGB").save(buffer, "JPEG", quality=90)
+                    return base64.b64encode(buffer.getvalue()).decode("ascii")
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+
 def process_master_bridge(payload: dict) -> dict:
     """
     Classify and extract structured data from any supported document.
@@ -181,9 +201,11 @@ def process_master_bridge(payload: dict) -> dict:
     source_file = payload["source_file"]
 
     # Classify
+    from tools.extract_master_router import PdfInputError, classify_document
     try:
-        from tools.extract_master_router import classify_document
         classification = classify_document(source_file, payload.get("source_type", ""))
+    except PdfInputError as exc:
+        return _failed(payload, exc.code, str(exc))
     except Exception as exc:
         return _failed(payload, DECISION_CLASSIFICATION_FAIL,
                        f"Classification error: {exc}")
@@ -195,6 +217,22 @@ def process_master_bridge(payload: dict) -> dict:
     prescan = classification.get("verbatim_prescan") or {}
     classification["verbatim_classifier_mode"] = verbatim_mode
     family = classification.get("family", "unknown")
+
+    preview_requested = (payload.get("metadata") or {}).get("receipt_pdf_routing") is True
+    if family == "receipt_pdf" or (
+        preview_requested and family == "scanned_invoice_pdf" and classification.get("page_count", 0) > 0
+    ):
+        out = _base_output(payload, classification)
+        out["status"] = "NEEDS_REVIEW"
+        out["router_decision"] = f"routed_to_{family}"
+        if preview_requested and (family == "scanned_invoice_pdf" or classification.get("page_count") == 1):
+            try:
+                out["pdf_preview_jpeg_base64"] = _pdf_preview(source_file)
+            except Exception:
+                out["review_reason"] = "The PDF preview could not be created. Review the original file."
+        elif family == "receipt_pdf":
+            out["review_reason"] = "Review the original receipt PDF. Automatic receipt routing uses one page."
+        return out
 
     if verbatim_mode == "enforce" and prescan.get("verbatim_hit"):
         route_hint = prescan.get("route_hint")

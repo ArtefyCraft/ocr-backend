@@ -274,10 +274,29 @@ def detect_physical_type(path: str) -> str:
 # PDF text extraction (classification only — lightweight)
 # ---------------------------------------------------------------------------
 
+class PdfInputError(ValueError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def pdf_input_error(error: Exception) -> Optional[PdfInputError]:
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+    from pdfminer.pdfparser import PDFSyntaxError
+    from pdfplumber.utils.exceptions import PdfminerException
+
+    original = error.__cause__ or error.__context__ or error
+    if isinstance(error, PDFPasswordIncorrect) or isinstance(original, PDFPasswordIncorrect):
+        return PdfInputError("pdf_password_required", "PDF requires a password. Upload an unlocked copy.")
+    if isinstance(error, (PDFSyntaxError, PdfminerException)) or isinstance(original, PDFSyntaxError):
+        return PdfInputError("pdf_invalid", "PDF could not be read. Export or download a fresh copy.")
+    return None
+
+
 def _extract_pdf_text_for_classification(pdf_path: str, max_pages: int = 3) -> tuple[str, int]:
     """
     Extract up to max_pages of text for classification purposes.
-    Returns (text, page_count). Returns ("", 0) on error.
+    Returns (text, page_count) or raises if the PDF cannot be opened.
     """
     try:
         import pdfplumber
@@ -289,8 +308,28 @@ def _extract_pdf_text_for_classification(pdf_path: str, max_pages: int = 3) -> t
                 if t:
                     parts.append(t)
         return "\n".join(parts), page_count
-    except Exception:
-        return "", 0
+    except Exception as exc:
+        input_error = pdf_input_error(exc)
+        if input_error:
+            raise input_error from exc
+        raise
+
+
+def _has_receipt_title(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    invoice_title = re.compile(r"^(?:tax invoice|invoice|r[ēe][ķk]ins|pavadz[īi]me)\b", re.IGNORECASE)
+    receipt_title = re.compile(
+        r"^(?:(?:fiscal |sales |cash )?receipt|(?:kases )?[čc]eks|fisk[āa]lais [čc]eks)"
+        r"(?=\s*(?:$|:|#|no\.?\b|nr\.?\b|\d))",
+        re.IGNORECASE,
+    )
+    if any(invoice_title.match(line) for line in lines[:12]):
+        return False
+    if any(receipt_title.match(line) for line in lines[:12]):
+        return True
+    tender = re.compile(r"^(?:cash (?:tendered|received)|sa[ņn]emts skaidr[āa] naud[āa])\b", re.IGNORECASE)
+    change = re.compile(r"^(?:change (?:due|given)|izdota nauda|atlikums)\b", re.IGNORECASE)
+    return any(tender.match(line) for line in lines) and any(change.match(line) for line in lines)
 
 
 def _ocr_image_for_classification(image_path: str) -> str:
@@ -301,12 +340,9 @@ def _ocr_image_for_classification(image_path: str) -> str:
     try:
         import pytesseract
         from PIL import Image
-        import os
-        pytesseract.pytesseract.tesseract_cmd = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-        os.environ.setdefault(
-            "TESSDATA_PREFIX",
-            str(Path(__file__).parent.parent / "tessdata"),
-        )
+        from tools.tesseract_config import configure_tesseract
+
+        configure_tesseract(pytesseract)
         img = Image.open(image_path).convert("RGB")
         return pytesseract.image_to_string(img, lang="lav+eng", config="--oem 3 --psm 6")
     except Exception:
@@ -446,6 +482,13 @@ def classify_document(
     text_len = len(text.replace(" ", "").replace("\n", ""))
     # _CLUSTER_A_v1: capture text so _finalize can prescan it.
     ocr_text_for_prescan = text or ""
+
+    if _has_receipt_title(text):
+        return _finalize({
+            "family": "receipt_pdf", "confidence": "high", "reason": "Receipt title in PDF text",
+            "physical_type": phys, "telecom_score": 0, "invoice_score": 0,
+            "text_length": text_len, "page_count": page_count,
+        })
 
     # No text layer → scanned invoice
     if text_len < MIN_TEXT_CHARS:

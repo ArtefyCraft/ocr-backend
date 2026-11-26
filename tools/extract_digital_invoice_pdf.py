@@ -33,6 +33,11 @@ from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
+if __package__:
+    from .labeled_totals import parse_latvian_totals
+else:
+    from labeled_totals import parse_latvian_totals
+
 try:
     import pdfplumber
 except ImportError:
@@ -153,6 +158,59 @@ def extract_text(pdf_path: str) -> str:
     return "\n".join(parts)
 
 
+_SPLIT_INVOICE_LABELS = {
+    "invoice_number": r"(?im)\bInvoice[ \t]+(?:number|#)[ \t]*:?[ \t]*$",
+    "invoice_date": r"(?im)\bInvoice[ \t]+date[ \t]*:?[ \t]*$",
+}
+
+
+def _invoice_fields_below_labels(pdf_path: Path, labels: dict[str, str]) -> dict:
+    """Read a standalone value directly below its label in the same column."""
+    candidates = {field: set() for field in labels}
+    with pdfplumber.open(pdf_path) as pdf:
+        for page in pdf.pages:
+            words = page.extract_words()
+            for field, label in labels.items():
+                for match in page.search(label, return_chars=False):
+                    nearby_words = [
+                        word for word in words
+                        if -5 <= word["x0"] - match["x0"] < 130
+                        and 0 <= word["top"] - match["bottom"] <= 30
+                    ]
+                    if not nearby_words:
+                        continue
+                    top = min(word["top"] for word in nearby_words)
+                    line = sorted((word for word in nearby_words if word["top"] - top <= 3),
+                                  key=lambda word: word["x0"])
+                    if abs(line[0]["x0"] - match["x0"]) > 5:
+                        continue
+                    value = " ".join(word["text"] for word in line)
+                    if field == "invoice_date":
+                        value = _parse_date(value)
+                    elif not re.fullmatch(r"[\w/-]+", value) or not re.search(r"\d", value):
+                        value = None
+                    if value:
+                        candidates[field].add(value)
+    return {field: values.pop() for field, values in candidates.items() if len(values) == 1}
+
+
+def _labeled_eur_totals(text: str) -> dict:
+    """Extract a complete EUR totals block when its labeled amounts reconcile."""
+    amount = r"[ \t]+(\d+[.,]\d{2})[ \t]*"
+    matches = set(re.findall(
+        rf"(?im)^[ \t]*Subtotal{amount}\n"
+        rf"[ \t]*VAT[ \t]+\(\d+%\){amount}\n"
+        rf"[ \t]*Amount due[ \t]+\(EUR\){amount}$",
+        text,
+    ))
+    if len(matches) != 1:
+        return {}
+    net, vat, gross = map(_parse_amount, matches.pop())
+    if gross <= 0 or round(net + vat, 2) != gross:
+        return {}
+    return {"total_net": net, "total_vat": vat, "total_gross": gross}
+
+
 # ---------------------------------------------------------------------------
 # Invoice type detection
 # ---------------------------------------------------------------------------
@@ -168,6 +226,18 @@ def _detect_invoice_type(text: str) -> str:
     if re.search(r'\bINVOICE\b', text, re.IGNORECASE):
         return 'invoice'
     return 'invoice'
+
+
+def _has_regular_latvian_invoice_title(text: str) -> bool:
+    header = "\n".join(text.strip().splitlines()[:12])
+    return bool(
+        re.match(r"(?i)R[ēe][ķk]ins(?:[ \t]+Nr\.?[ \t]+\S+)?(?:\n|$)", header)
+        and not re.search(
+            r"(?i)kred[īi]tr[ēe][ķk]ins|kred[īi]ta r[ēe][ķk]ins|credit note|"
+            r"ieskaita akts|savstarp[ēe]jais ieskaits|pro.?forma|priek[šs]apmaksa|avansa r[ēe][ķk]ins",
+            header,
+        )
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -595,6 +665,7 @@ def extract_digital_invoice(pdf_path: str) -> dict:
 
     # --- Document type ---
     result["invoice_type"] = _detect_invoice_type(raw_text)
+    regular_lv_invoice = result["invoice_type"] == "invoice" and _has_regular_latvian_invoice_title(raw_text)
 
     # --- VAT flags (needed early for amount parsing) ---
     result["reverse_charge"] = _detect_reverse_charge(raw_text)
@@ -605,14 +676,48 @@ def extract_digital_invoice(pdf_path: str) -> dict:
     # --- Core fields ---
     result["invoice_number"], src["invoice_number"] = _parse_invoice_number(raw_text)
     result["invoice_date"], src["invoice_date"] = _parse_invoice_date(raw_text)
+    missing_labels = {
+        field: pattern for field, pattern in _SPLIT_INVOICE_LABELS.items()
+        if result[field] is None and re.search(pattern, raw_text)
+    }
+    if missing_labels:
+        for field, value in _invoice_fields_below_labels(path, missing_labels).items():
+            result[field] = value
+            src[field] = "pdf_label_above_value"
     result["due_date"], src["due_date"] = _parse_due_date(raw_text)
     result["seller_name"], src["seller_name"] = _parse_seller_name(raw_text)
+    if result["seller_name"] is None and regular_lv_invoice:
+        seller_names = set(re.findall(
+            r"(?im)^P[āa]rdev[ēe]js[ \t]*:?[ \t]+(SIA[ \t]+[^\n]+?)"
+            r"(?=[ \t]+(?:Pirc[ēe]js|(?:Re[ģg]\.|PVN)[ \t]+Nr\.?)(?:[ \t:]|$)|[ \t]*$)",
+            raw_text,
+        ))
+        if len(seller_names) == 1:
+            result["seller_name"] = seller_names.pop()
+            src["seller_name"] = "explicit_seller_label"
     result["seller_vat"], src["seller_vat"] = _parse_seller_vat(raw_text)
 
     # --- Amounts ---
     result["total_gross"], src["total_gross"] = _parse_total_gross(raw_text)
     result["total_net"], src["total_net"] = _parse_total_net(raw_text)
     result["total_vat"], src["total_vat"] = _parse_total_vat(raw_text)
+    if result["total_gross"] is None and result["currency"] == "EUR":
+        totals = _labeled_eur_totals(raw_text)
+        if totals and all(result[field] in (None, value) for field, value in totals.items()):
+            for field, value in totals.items():
+                if result[field] is None:
+                    result[field] = value
+                    src[field] = "reconciled_eur_totals"
+    if (regular_lv_invoice and result["total_gross"] is None and result["currency"] == "EUR"
+            and not result["reverse_charge"] and not result["non_vat_payer"]):
+        latvian_totals = parse_latvian_totals(raw_text)
+        if latvian_totals:
+            net, vat, gross = latvian_totals
+            vat_is_tax_base = src["total_vat"] == "pvn_21pct" and result["total_vat"] == net
+            if result["total_net"] in (None, net) and (result["total_vat"] in (None, vat) or vat_is_tax_base):
+                for field, value in zip(("total_net", "total_vat", "total_gross"), (net, vat, gross)):
+                    result[field] = value
+                    src[field] = "reconciled_latvian_totals"
 
     # --- For non-VAT payers: net = gross if net not found ---
     if result["non_vat_payer"] and result["total_net"] is None and result["total_gross"] is not None:

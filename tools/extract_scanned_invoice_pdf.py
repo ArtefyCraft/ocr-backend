@@ -27,7 +27,6 @@ Usage:
   python tools/extract_scanned_invoice_pdf.py samples/invoices/scanned_pdf/laskana_26_024_scan.pdf
 """
 
-import os
 import re
 import sys
 import json
@@ -50,17 +49,12 @@ except ImportError:
 # Tesseract configuration
 # ---------------------------------------------------------------------------
 
-TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-TESSDATA_DIR  = str(Path(__file__).parent.parent / "tessdata")
 OCR_LANG      = "lav+eng"
 OCR_CONFIG    = "--oem 3 --psm 6"   # LSTM + assume uniform block of text
 
-if _HAS_TESSERACT:
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-    os.environ["TESSDATA_PREFIX"] = TESSDATA_DIR
-
 # Re-use field parsers from digital invoice extractor
 sys.path.insert(0, str(Path(__file__).parent.parent))
+from tools.tesseract_config import configure_tesseract
 from tools.extract_digital_invoice_pdf import (
     _parse_invoice_number,
     _parse_invoice_date,
@@ -113,17 +107,28 @@ def _extract_via_ocr(pdf_path: str, dpi: int = 200) -> tuple[str, str]:
     if not _HAS_TESSERACT:
         return "", "tesseract_unavailable"
 
-    parts = []
     try:
+        configure_tesseract(pytesseract)
         with pdfplumber.open(pdf_path) as pdf:
-            for page in pdf.pages:
-                pi = page.to_image(resolution=dpi)
-                pil_img = pi.original.convert("RGB")
-                text = pytesseract.image_to_string(
-                    pil_img, lang=OCR_LANG, config=OCR_CONFIG
+            def read_pages(config):
+                return "\n".join(
+                    pytesseract.image_to_string(
+                        page.to_image(resolution=dpi).original.convert("RGB"),
+                        lang=OCR_LANG, config=config,
+                    )
+                    for page in pdf.pages
                 )
-                parts.append(text)
-        return "\n".join(parts), "tesseract_lav_eng"
+
+            primary = read_pages(OCR_CONFIG)
+            if not _has_invoice_fields(primary):
+                try:
+                    oriented = read_pages("--oem 3 --psm 1")
+                except pytesseract.TesseractError:
+                    # Orientation data may be absent in an existing installation.
+                    oriented = ""
+                if _has_invoice_fields(oriented):
+                    return oriented, "tesseract_lav_eng_auto_orientation"
+        return primary, "tesseract_lav_eng"
     except Exception as exc:
         return "", f"ocr_error:{exc}"
 
@@ -133,6 +138,7 @@ def _ocr_image_file(img_path: str) -> tuple[str, str]:
     if not _HAS_TESSERACT:
         return "", "tesseract_unavailable"
     try:
+        configure_tesseract(pytesseract)
         img = Image.open(img_path).convert("RGB")
         text = pytesseract.image_to_string(img, lang=OCR_LANG, config=OCR_CONFIG)
         return text, "tesseract_lav_eng"
@@ -217,6 +223,12 @@ def _parse_total_gross_ocr(text: str) -> tuple[Optional[float], str]:
     # but expose it here too for completeness (avoids double call in edge cases).
 
     return None, "not_found"
+
+
+def _has_invoice_fields(text: str) -> bool:
+    text = _clean_ocr_text(text)
+    return bool(_parse_invoice_number(text)[0] and _parse_invoice_date(text)[0]
+                and _parse_total_gross_ocr(text)[0])
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ uvicorn[standard]>=0.29.0
 
 # PDF text extraction
 pdfplumber>=0.10.0
+pypdfium2>=4
 
 # Image OCR
 pytesseract>=0.3.10

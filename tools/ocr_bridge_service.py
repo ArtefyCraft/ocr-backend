@@ -48,6 +48,7 @@ from tools.ocr_bridge_digital_invoice import process_invoice_bridge
 from tools.ocr_bridge_scanned_invoice import process_scanned_invoice_bridge
 from tools.ocr_bridge_receipt_image import process_receipt_bridge
 from tools.ocr_bridge_master_router import process_master_bridge
+from tools.extract_master_router import pdf_input_error
 
 # ---------------------------------------------------------------------------
 # Unified schema normalizer (Section 12 of architecture plan)
@@ -604,6 +605,15 @@ def process_master(req: ProcessRequest):
                 pass
 
 
+def _raise_pdf_http_error(exc: Exception) -> None:
+    input_error = pdf_input_error(exc)
+    if input_error:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": input_error.code, "message": str(input_error)},
+        ) from exc
+
+
 @app.post("/extract-text", tags=["extraction"])
 def extract_text(req: ProcessRequest):
     """
@@ -674,6 +684,9 @@ def extract_text(req: ProcessRequest):
             "document_family": document_family,
             "file_name": req.file_name or ""
         }
+    except Exception as exc:
+        _raise_pdf_http_error(exc)
+        raise
     finally:
         if tmp_path:
             try:
@@ -768,6 +781,9 @@ def extract_raw(req: ProcessRequest):
             "page_count": len(pages_out),
             "pages": pages_out,
         }
+    except Exception as exc:
+        _raise_pdf_http_error(exc)
+        raise
     finally:
         if tmp_path is not None:
             try:

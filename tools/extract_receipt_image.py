@@ -32,12 +32,18 @@ Usage:
   python tools/extract_receipt_image.py samples/receipts/image_good/kursi_01.jpeg
 """
 
-import os
 import re
 import sys
 import json
 from pathlib import Path
 from typing import Optional
+
+if __package__:
+    from .labeled_totals import parse_latvian_totals
+    from .tesseract_config import configure_tesseract
+else:
+    from labeled_totals import parse_latvian_totals
+    from tesseract_config import configure_tesseract
 
 try:
     import pytesseract
@@ -50,15 +56,9 @@ except ImportError:
 # Tesseract configuration
 # ---------------------------------------------------------------------------
 
-TESSERACT_CMD = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-TESSDATA_DIR  = str(Path(__file__).parent.parent / "tessdata")
 OCR_LANG      = "lav+eng"
 OCR_CONFIG_6  = "--oem 3 --psm 6"   # Uniform text block
 OCR_CONFIG_4  = "--oem 3 --psm 4"   # Single column
-
-if _HAS_TESSERACT:
-    pytesseract.pytesseract.tesseract_cmd = TESSERACT_CMD
-    os.environ["TESSDATA_PREFIX"] = TESSDATA_DIR
 
 SUPPORTED_EXTENSIONS = {".jpeg", ".jpg", ".png", ".bmp", ".tiff", ".tif", ".webp"}
 
@@ -71,6 +71,7 @@ def _ocr_image(img: "Image.Image", config: str) -> str:
     if not _HAS_TESSERACT:
         return ""
     try:
+        configure_tesseract(pytesseract)
         return pytesseract.image_to_string(img, lang=OCR_LANG, config=config)
     except Exception:
         return ""
@@ -204,6 +205,10 @@ def _seller_line_quality(line: str) -> bool:
 
 
 def _parse_seller_name(text: str) -> tuple[Optional[str], str]:
+    match = re.search(r"(?im)^P[āa]rdev[ēe]js[ \t]*:?[ \t]+(SIA[ \t]+[^\n]+)$", text)
+    if match and _seller_line_quality(match[1]):
+        return match[1].strip(), "labeled_seller"
+
     for pattern, name in _SELLER_PATTERNS:
         if re.search(pattern, text, re.I):
             return name, "known_seller"
@@ -219,6 +224,7 @@ def _parse_seller_name(text: str) -> tuple[Optional[str], str]:
 
 def _parse_receipt_number(text: str) -> tuple[Optional[str], str]:
     patterns = [
+        (r"(?m)^[ČC]eka[ \t]+Nr[.:]?[ \t]+(\d{4,})[ \t]*$", "ceka_nr"),
         (r"Dokuments?:\s*(\d{5,})",                    "dokuments"),
         (r"PAVADZ.{1,4}ME\s+Nr[.:]?\s*(\S+)",          "pavadzime_nr"),
         (r"Kv.{1,4}ts\s+[Nn][Rr]\.?\s+(\d{4,})",      "kvits_nr"),
@@ -514,7 +520,12 @@ def extract_receipt(image_path: str) -> dict:
     result["discounts"]                            = _parse_discounts(raw_text)
 
     # VAT summary
-    total_net, total_vat, vat_method = _parse_vat_summary(raw_text)
+    labeled_totals = parse_latvian_totals(raw_text)
+    if labeled_totals and result["total_gross"] in (None, labeled_totals[2]):
+        total_net, total_vat, result["total_gross"] = labeled_totals
+        vat_method = src["total_gross"] = "labeled_vat_totals"
+    else:
+        total_net, total_vat, vat_method = _parse_vat_summary(raw_text)
     if total_net is not None:
         result["total_net"] = total_net
         src["total_net"]    = vat_method
