@@ -23,7 +23,10 @@ Input schema (JSON):
 
 Output schema (JSON):
   status            str   OK | NEEDS_REVIEW | FAILED
-  invoice_type      str   invoice | advance_invoice | delivery_invoice | invoice_factura
+  invoice_type      str   invoice | advance_invoice | credit_note | delivery_invoice | invoice_factura
+  credit_note_reference  dict?  Original invoice number and optional date (credit notes only)
+  item_description  str?  Single verified printed description (credit or advance only)
+  verified_digital_accounting  bool?  True only when the printed description and amounts are verified
   seller_name       str?
   seller_vat        str?
   invoice_number    str?
@@ -152,12 +155,15 @@ def process_invoice_bridge(payload: dict) -> dict:
     for field in [
         "invoice_type", "seller_name", "seller_vat",
         "invoice_number", "invoice_date", "due_date", "currency",
+        "item_description", "verified_digital_accounting",
         "total_gross", "total_net", "total_vat", "vat_rate",
         "reverse_charge", "non_vat_payer", "booking_amount",
         "warnings", "confidence", "triangle_status",
     ]:
         if field in extracted:
             out[field] = extracted[field]
+    if out["invoice_type"] == "credit_note" and extracted.get("credit_note_reference"):
+        out["credit_note_reference"] = extracted["credit_note_reference"]
 
     # --- Determine status ---
     if extracted.get("extraction_method") == "failed":

@@ -22,7 +22,9 @@ New contract fields added to master output:
     Each rinda: {prece_pakalpojums, summa_ar_pvn, summa_bez_pvn, atlaide}
 """
 
+import math
 import re
+from decimal import Decimal
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -38,12 +40,12 @@ _VAT_RATES = (0.21, 0.12, 0.05)
 # ---------------------------------------------------------------------------
 
 
-def _num(v) -> Optional[float]:
+def _num(v, *, signed: bool = False) -> Optional[float]:
     if v is None:
         return None
     try:
         f = float(v)
-        return f if f >= 0 else None
+        return f if math.isfinite(f) and (signed or f >= 0) else None
     except (ValueError, TypeError):
         return None
 
@@ -75,6 +77,27 @@ def _seller_suspect(name: Optional[str]) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _valid_credit_totals(ext: dict) -> bool:
+    reference = ext.get("credit_note_reference")
+    number = reference.get("number") if isinstance(reference, dict) else None
+    if not isinstance(number, str) or not number.strip():
+        return False
+    invoice_number = ext.get("invoice_number")
+    if (not isinstance(invoice_number, str) or not invoice_number.strip()
+            or invoice_number.strip().casefold() == number.strip().casefold()):
+        return False
+
+    gross = _num(ext.get("total_gross"), signed=True)
+    net = _num(ext.get("total_net"), signed=True)
+    vat = _num(ext.get("total_vat"), signed=True)
+    booking = _num(ext.get("booking_amount"), signed=True)
+    return (
+        gross is not None and gross < 0 and gross == booking
+        and net is not None and net <= 0 and vat is not None and vat <= 0
+        and Decimal(str(net)) + Decimal(str(vat)) == Decimal(str(gross))
+    )
+
+
 def infer_financials(ext: dict) -> dict:
     """
     Complete the gross/net/vat triangle from available data.
@@ -86,6 +109,23 @@ def infer_financials(ext: dict) -> dict:
     """
     out      = dict(ext)
     inferred: list[str] = []
+
+    if out.get("invoice_type") == "credit_note":
+        # The extractor verifies printed credit amounts. Never infer a credit or change its sign here.
+        valid = _valid_credit_totals(out)
+        out["triangle_status"] = "OK" if valid else "NEEDS_REVIEW"
+        if not valid:
+            out["booking_amount"] = None
+        out["_inferred"] = inferred
+        return out
+
+    for field in ("total_gross", "total_net", "total_vat"):
+        signed = _num(out.get(field), signed=True)
+        if signed is not None and signed < 0:
+            # A printed negative on an ordinary document is evidence for review, not a missing field to infer.
+            out["triangle_status"] = "NEEDS_REVIEW"
+            out["_inferred"] = inferred
+            return out
 
     gross = _num(out.get("total_gross"))
     net   = _num(out.get("total_net"))
@@ -264,9 +304,14 @@ def build_output_contract(master_out: dict) -> dict:
     datums    = ext.get("invoice_date") or ext.get("receipt_date") or None
     pardevejs = ext.get("seller_name") or None
 
-    gross = _num(ext.get("total_gross"))
-    net   = _num(ext.get("total_net"))
-    vat   = _num(ext.get("total_vat"))
+    is_credit = ext.get("invoice_type") == "credit_note"
+    if is_credit and (orig_status != "OK" or ext.get("triangle_status") != "OK"):
+        gross = net = vat = None
+        ext["booking_amount"] = None
+    else:
+        gross = _num(ext.get("total_gross"), signed=is_credit)
+        net   = _num(ext.get("total_net"), signed=is_credit)
+        vat   = _num(ext.get("total_vat"), signed=is_credit)
 
     # Override gross with booking_amount for telecom
     if fam == "telecom_pdf":

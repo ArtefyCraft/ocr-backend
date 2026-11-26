@@ -284,14 +284,14 @@ def _credit_reference(text: str, invoice_number: str | None) -> dict | None:
     return {"number": number, "date": dates.pop()} if len(dates) == 1 else {"number": number, "date": None}
 
 
-def _credit_note_header_fields(text: str) -> tuple[str | None, str | None]:
+def _explicit_header_fields(text: str, title: str, *, stop_at_reference: bool = False) -> tuple[str | None, str | None]:
     header = "\n".join([line for line in text.splitlines() if line.strip()][:12])
-    reference_line = _CREDIT_REFERENCE.search(header)
+    reference_line = _CREDIT_REFERENCE.search(header) if stop_at_reference else None
     if reference_line:
         header = header[:reference_line.start()]
     numbers = {
         number for number in re.findall(
-            rf"(?im)^[ \t]*{_CREDIT_TITLE}[ \t]+(?:Nr\.?|No\.?|#)[ \t]*:?[ \t]*([\w/-]+)[ \t]*$",
+            rf"(?im)^[ \t]*{title}[ \t]+(?:Nr\.?|No\.?|#)[ \t]*:?[ \t]*([\w/-]+)[ \t]*$",
             header,
         )
         if re.search(r"\d", number) and not _parse_date(number)
@@ -331,16 +331,73 @@ def _parse_credit_totals(text: str, zero_vat_basis: bool) -> tuple[float, float,
     return -float(abs(net)), -float(abs(vat)) if vat else 0.0, -float(abs(gross))
 
 
+_REQUESTED_ADVANCE_LABEL = r"(?:Avansa[ \t]+summa|Piepras[īi]tais[ \t]+avanss)"
+
+
 def _requested_advance_matches(text: str, net: float, gross: float) -> bool:
     amounts = {
         _parse_amount(value)
         for value in re.findall(
-            r"(?im)^[ \t]*(?:Avansa[ \t]+summa|Piepras[īi]tais[ \t]+avanss)"
+            rf"(?im)^[ \t]*{_REQUESTED_ADVANCE_LABEL}"
             r"[ \t]*:?[ \t]+(\d+[.,]\d{2})[ \t]*$",
             text,
         )
     }
     return amounts == {net} or amounts == {gross}
+
+
+def _printed_description(value: str) -> str | None:
+    value = value.strip()
+    if _DOCUMENT_HEADING.match(value) or not re.search(r"[^\W\d_]{2}", value) or re.search(
+        r"(?i)\b(?:(?:Pas[ūu]t[īi]juma|L[īi]guma|Dokumenta|R[ēe][ķk]ina)[ \t]+Nr\.?|"
+        r"Atsauce|Kontakt(?:s|i|persona)|T[āa]lrunis|E-pasts|IBAN|P[āa]rdev[ēe]js|Pirc[ēe]js|Sa[ņn][ēe]m[ēe]js)\b|@",
+        value,
+    ):
+        return None
+    return value
+
+
+def _single_credit_description(text: str, net: float) -> str | None:
+    headers = list(re.finditer(
+        r"(?im)^[ \t]*Apraksts[ \t]+Daudzums[ \t]+(?:(?P<unit>Vien[īi]bas[ \t]+cena)[ \t]+)?"
+        r"(?:Kred[īi]ta[ \t]+summa|Summa)[ \t]*$",
+        text,
+    ))
+    if len(headers) != 1:
+        return None
+    header = headers[0]
+    amount = r"[−-]?\d+[.,]\d{2}"
+    unit_price = rf"[ \t]+(?P<unit_price>{amount})" if header["unit"] else ""
+    match = re.match(
+        rf"(?i)\n(?:[ \t]*\n)*[ \t]*(?P<description>[^\n]+?)[ \t]+(?P<quantity>[−-]?\d+)"
+        rf"{unit_price}[ \t]+(?P<total>{amount})[ \t]*\n(?:[ \t]*\n)*[ \t]*PVN[ \t]+likme\b",
+        text[header.end():],
+    )
+    if not match:
+        return None
+
+    def magnitude(key):
+        return abs(Decimal(match[key].replace("−", "-").replace(",", ".")))
+
+    total = magnitude("total")
+    quantity = magnitude("quantity")
+    if not quantity or total != abs(Decimal(str(net))) or (unit_price and quantity * magnitude("unit_price") != total):
+        return None
+    return _printed_description(match["description"])
+
+
+def _printed_advance_description(text: str, net: float, gross: float) -> str | None:
+    labels = list(re.finditer(r"(?im)^[ \t]*Avansa[ \t]+apraksts[ \t]*:?[ \t]+", text))
+    if len(labels) != 1:
+        return None
+    match = re.match(
+        rf"(?i)(?P<description>[^\n]+)\n(?:[ \t]*\n)*[ \t]*{_REQUESTED_ADVANCE_LABEL}"
+        r"[ \t]*:?[ \t]+(?P<amount>\d+[.,]\d{2})[ \t]*(?:\n|$)",
+        text[labels[0].end():],
+    )
+    if not match or _parse_amount(match["amount"]) not in (net, gross):
+        return None
+    return _printed_description(match["description"])
 
 
 # ---------------------------------------------------------------------------
@@ -779,7 +836,9 @@ def extract_digital_invoice(pdf_path: str) -> dict:
 
     # --- Core fields ---
     if explicit_kind == "credit":
-        result["invoice_number"], result["invoice_date"] = _credit_note_header_fields(raw_text)
+        result["invoice_number"], result["invoice_date"] = _explicit_header_fields(
+            raw_text, _CREDIT_TITLE, stop_at_reference=True,
+        )
         for field in ("invoice_number", "invoice_date"):
             src[field] = "credit_note_heading" if result[field] else "not_found"
         result["credit_note_reference"] = _credit_reference(raw_text, result["invoice_number"])
@@ -855,6 +914,18 @@ def extract_digital_invoice(pdf_path: str) -> dict:
     triangle_status = _validate_triangle(
         result["total_gross"], result["total_net"], result["total_vat"], warnings
     )
+
+    if triangle_status == "OK" and all(result[field] for field in ("seller_name", "invoice_date", "invoice_number")):
+        description = None
+        if explicit_kind == "credit" and src.get("total_gross") == "reconciled_credit_totals":
+            description = _single_credit_description(raw_text, result["total_net"])
+        elif explicit_kind == "advance" and src.get("total_gross") == "reconciled_latvian_totals":
+            if _explicit_header_fields(raw_text, _ADVANCE_TITLE) == (result["invoice_number"], result["invoice_date"]):
+                description = _printed_advance_description(raw_text, result["total_net"], result["total_gross"])
+        if description:
+            result["item_description"] = description
+            result["verified_digital_accounting"] = True
+            src["item_description"] = "printed_item_description"
 
     # --- Warnings for missing required fields ---
     required = ["invoice_number", "invoice_date", "total_gross", "seller_name"]

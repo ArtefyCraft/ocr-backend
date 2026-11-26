@@ -288,6 +288,13 @@ def process_master_bridge(payload: dict) -> dict:
         # Normalizer failure is non-fatal — log and continue with raw output
         out.setdefault("error_message", f"Normalizer error: {exc}")
 
+    fields = out["extracted_data"]
+    verified_digital = fields.pop("verified_digital_accounting", False) is True
+    if (verified_digital and (payload.get("metadata") or {}).get("verified_digital_accounting") is True
+            and family == "digital_invoice_pdf" and out.get("page_count") == 1
+            and out.get("status") == "OK" and out.get("statuss") == "OK"):
+        out["verified_digital_accounting"] = True
+
     return out
 
 

@@ -11,6 +11,9 @@ Pārdevējs SIA Pļavas Darbnīca
 Pircējs SIA Dzintara Tirgus
 Sākotnējā dokumenta Nr. OR-215
 Datums 23.11.2026
+Apraksts Daudzums Vienības cena Kredīta summa
+Atgriezti materiāli 1 100,00 100,00
+PVN likme Bāze PVN
 Kreditējamā summa bez PVN 100,00
 PVN 21,00
 Kreditējamā summa ar PVN 121,00
@@ -84,6 +87,41 @@ class DigitalCreditAdvanceTests(unittest.TestCase):
         self.assertEqual(result["booking_amount"], 290.40)
         text = _ADVANCE.replace("Pieprasītais avanss 240,00", "Pieprasītais avanss 960,00")
         self.assertIsNone(self.parse(text)["booking_amount"])
+
+    def test_credit_description_requires_one_matching_printed_item(self):
+        result = self.parse(_CREDIT)
+        self.assertEqual(result["item_description"], "Atgriezti materiāli")
+        self.assertIs(result["verified_digital_accounting"], True)
+        for line in (
+            "Atgriezti materiāli 1 100,00 99,00",
+            "Atgriezti materiāli 2 100,00 100,00",
+            "Atgriezti materiāli 1 100,00 100,00\nCits materiāls 1 1,00 1,00",
+            "Pasūtījuma Nr. OR-215 1 100,00 100,00",
+        ):
+            with self.subTest(line=line):
+                result = self.parse(_CREDIT.replace("Atgriezti materiāli 1 100,00 100,00", line))
+                self.assertNotIn("item_description", result)
+                self.assertNotIn("verified_digital_accounting", result)
+
+    def test_advance_description_uses_explicit_label_and_supported_amount(self):
+        self.assertNotIn("item_description", self.parse(_ADVANCE))
+        marker = "Pieprasītais avanss 240,00"
+        explicit = _ADVANCE.replace(marker, "Avansa apraksts: Materiālu sagāde\n" + marker)
+        result = self.parse(explicit)
+        self.assertEqual(result["item_description"], "Materiālu sagāde")
+        self.assertIs(result["verified_digital_accounting"], True)
+        for text in (
+            explicit.replace(marker, "Pieprasītais avanss 960,00"),
+            explicit.replace("Materiālu sagāde", "Līguma Nr. LI-215"),
+            explicit.replace("Materiālu sagāde", "Tālrunis 12345678"),
+            explicit.replace("Materiālu sagāde", "Avansa rēķins"),
+            explicit.replace("Datums 26.11.2026", "Apmaksas termiņš 26.11.2026"),
+            explicit.replace(marker, "Pasūtījuma Nr. PA-215\n" + marker),
+        ):
+            with self.subTest(text=text):
+                result = self.parse(text)
+                self.assertNotIn("item_description", result)
+                self.assertNotIn("verified_digital_accounting", result)
 
 
 if __name__ == "__main__":
