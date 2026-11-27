@@ -405,21 +405,23 @@ def _printed_description(value: str) -> str | None:
     return value
 
 
-def _single_credit_description(text: str, net: float) -> str | None:
+def _single_reconciled_item_description(text: str, net: float, *, credit: bool = False) -> str | None:
+    credit_amount_header = r"Kred[īi]ta[ \t]+summa|" if credit else ""
     headers = list(re.finditer(
         r"(?im)^[ \t]*Apraksts[ \t]+Daudzums[ \t]+(?:(?P<unit>Vien[īi]bas[ \t]+cena)[ \t]+)?"
-        r"(?:(?P<net>Summa[ \t]+bez[ \t]+PVN)|Kred[īi]ta[ \t]+summa|Summa)[ \t]*$",
+        rf"(?:(?P<net>Summa[ \t]+bez[ \t]+PVN)|{credit_amount_header}Summa)[ \t]*$",
         text,
     ))
     if len(headers) != 1:
         return None
     header = headers[0]
-    amount = r"[−-]?\d+[.,]\d{2}"
+    sign = r"[−-]?" if credit else ""
+    amount = rf"{sign}\d+[.,]\d{{2}}"
     unit_price = rf"[ \t]+(?P<unit_price>{amount})" if header["unit"] else ""
     quantity_unit = r"(?:[ \t]+gab\.?)?" if header["net"] else ""
     next_header = r"(?:PVN[ \t]+likme|Summa[ \t]+bez[ \t]+PVN)" if header["net"] else r"PVN[ \t]+likme"
     match = re.match(
-        rf"(?i)\n(?:[ \t]*\n)*[ \t]*(?P<description>[^\n]+?)[ \t]+(?P<quantity>[−-]?\d+)"
+        rf"(?i)\n(?:[ \t]*\n)*[ \t]*(?P<description>[^\n]+?)[ \t]+(?P<quantity>{sign}\d+)"
         rf"{quantity_unit}{unit_price}[ \t]+(?P<total>{amount})[ \t]*\n(?:[ \t]*\n)*[ \t]*{next_header}\b",
         text[header.end():],
     )
@@ -999,15 +1001,18 @@ def extract_digital_invoice(pdf_path: str) -> dict:
     if triangle_status == "OK" and all(result[field] for field in ("seller_name", "invoice_date", "invoice_number")):
         description = None
         if explicit_kind == "credit" and src.get("total_gross") == "reconciled_credit_totals":
-            description = _single_credit_description(raw_text, result["total_net"])
+            description = _single_reconciled_item_description(raw_text, result["total_net"], credit=True)
         elif explicit_kind == "advance" and src.get("total_gross") == "reconciled_latvian_totals":
             if _explicit_header_fields(raw_text, _ADVANCE_TITLE) == (result["invoice_number"], result["invoice_date"]):
                 description = _printed_advance_description(
                     raw_text, result["total_net"], result["total_gross"], percentage_basis,
                 )
+        elif regular_lv_invoice and src.get("total_gross") == "reconciled_latvian_totals":
+            description = _single_reconciled_item_description(raw_text, result["total_net"])
         if description:
             result["item_description"] = description
-            result["verified_digital_accounting"] = True
+            if explicit_kind in ("credit", "advance"):
+                result["verified_digital_accounting"] = True
             src["item_description"] = "printed_item_description"
 
     # --- Warnings for missing required fields ---

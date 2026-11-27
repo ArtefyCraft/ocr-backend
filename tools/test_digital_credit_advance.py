@@ -104,6 +104,34 @@ class DigitalCreditAdvanceTests(unittest.TestCase):
         self.assertEqual(result["invoice_number"], "IV-999")
         self.assertIsNone(result["booking_amount"])
 
+    def test_ordinary_invoice_reads_only_one_positive_item_reconciling_to_printed_net(self):
+        invoice = """Rēķins Nr. INV-341
+Izrakstīšanas datums: 25.11.2026
+Pārdevējs SIA Pļavas Darbnīca
+Pircējs SIA Dzintara Tirgus
+Apraksts Daudzums Summa
+Montāžas darbi 1 100,00
+PVN likme Bāze PVN
+21% 100,00 21,00
+Summa bez PVN 100,00
+PVN 21,00
+KOPĀ ar PVN 121,00
+"""
+        result = self.parse(invoice)
+        self.assertEqual(result["item_description"], "Montāžas darbi")
+        self.assertEqual(result["booking_amount"], 121.0)
+        self.assertNotIn("verified_digital_accounting", result)
+        for line in (
+            "Montāžas darbi 1 121,00",
+            "Montāžas darbi 1 -100,00",
+            "Montāžas darbi 1 60,00\nMontāžas materiāli 1 40,00",
+            "Pasūtījuma Nr. OR-215 1 100,00",
+        ):
+            with self.subTest(line=line):
+                result = self.parse(invoice.replace("Montāžas darbi 1 100,00", line))
+                self.assertEqual(result["booking_amount"], 121.0)
+                self.assertNotIn("item_description", result)
+
     def test_advance_uses_requested_total_and_refuses_conflicting_basis(self):
         result = self.parse(_ADVANCE)
         self.assertEqual(result["invoice_type"], "advance_invoice")

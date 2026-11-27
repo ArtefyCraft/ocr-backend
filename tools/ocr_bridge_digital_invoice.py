@@ -25,7 +25,7 @@ Output schema (JSON):
   status            str   OK | NEEDS_REVIEW | FAILED
   invoice_type      str   invoice | advance_invoice | credit_note | delivery_invoice | invoice_factura
   credit_note_reference  dict?  Original invoice number and optional date (credit notes only)
-  item_description  str?  Single verified printed description (credit or advance only)
+  item_description  str?  Single verified printed item description, when available
   verified_digital_accounting  bool?  True only when the printed description and amounts are verified
   requested_advance_gross  num?  Verified requested percentage advance including VAT
   seller_name       str?
